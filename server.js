@@ -1,211 +1,417 @@
-// Paleidimas: node server.js   (Node 18+, jokių papildomų bibliotekų)
-// /          -> bet kuris .html failas aplanke (Vilniuslivetest.html ir pan.)
-// /gps       -> stops.lt gyvi duomenys (perduodami)
-// /stops     -> visos stotelės (iš GTFS)
-// /stop?id=  -> artimiausi atvykimai į stotelę pagal tvarkaraštį (iš GTFS)
-const http = require("http"), fs = require("fs"), path = require("path"), zlib = require("zlib");
-const { Readable } = require("stream");
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const AdmZip = require("adm-zip");
 
-const GPS = "https://stops.lt/vilnius/gps_full.txt";
-const GTFS = "https://www.stops.lt/vilnius/vilnius/gtfs.zip";
+const PORT = process.env.PORT || 3000;
+const HTML_PATH = path.join(__dirname, "vilnius-live.html");
+
+const GPS_SRC = "https://stops.lt/vilnius/gps_full.txt";
+const GTFS_SOURCES = [
+  "https://files.mobilitydatabase.org/mdb-1044/mdb-1044-202612200015/mdb-1044-202612200015.zip",
+  "https://www.stops.lt/vilnius/vilnius/gtfs.zip",
+];
+
+const WORK_DIR = path.join(os.tmpdir(), "vilnius-gtfs-cache");
+const ZIP_PATH = path.join(WORK_DIR, "gtfs.zip");
+const EXTRACT_DIR = path.join(WORK_DIR, "extracted");
+
 let gpsCache = { t: 0, body: "" };
+let gpsInFlight = null;
 
-// ---------- GTFS ----------
-let DB = null, loading = false, loadErr = "";
+const gtfs = {
+  loaded: false,
+  sourceUsed: "",
+  stops: new Map(),          // stop_id -> { id, code, name, lat, lon }
+  routes: new Map(),         // route_id -> { id, shortName, longName, type }
+  trips: new Map(),          // trip_id -> { id, routeId, serviceId, headsign, directionId, shapeId }
+  stopTimesByStop: new Map(),// stop_id -> [{ tripId, arrival, departure, seq }]
+  stopTimesByTrip: new Map(),// trip_id -> [{ stopId, arrival, departure, seq }]
+  shapes: new Map(),         // shape_id -> [{ lat, lon, seq }]
+  calendar: new Map(),       // service_id -> { days: [0..6], start, end }
+  calendarDates: new Map(),  // service_id -> Map(YYYYMMDD -> exceptionType)
+};
 
-function vilniusNow() {
-  const p = {};
-  for (const x of new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Vilnius", hour12: false,
-    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date()))
-    p[x.type] = x.value;
-  const utc = Date.UTC(+p.year, +p.month - 1, +p.day);
-  const ymd = d => { const x = new Date(d); return x.getUTCFullYear() * 10000 + (x.getUTCMonth() + 1) * 100 + x.getUTCDate(); };
-  return { today: ymd(utc), tomorrow: ymd(utc + 864e5), wd: new Date(utc).getUTCDay(), wd2: new Date(utc + 864e5).getUTCDay(),
-    sec: (+p.hour % 24) * 3600 + +p.minute * 60 + +p.second };
-}
-
-function readZip(buf) {
-  let e = buf.length - 22;
-  while (e >= 0 && buf.readUInt32LE(e) !== 0x06054b50) e--;
-  if (e < 0) throw new Error("Netinkamas zip");
-  const n = buf.readUInt16LE(e + 10);
-  let p = buf.readUInt32LE(e + 16);
-  const files = {};
-  for (let i = 0; i < n; i++) {
-    if (buf.readUInt32LE(p) !== 0x02014b50) break;
-    const method = buf.readUInt16LE(p + 10), csize = buf.readUInt32LE(p + 20);
-    const nl = buf.readUInt16LE(p + 28), el = buf.readUInt16LE(p + 30), cl = buf.readUInt16LE(p + 32);
-    const off = buf.readUInt32LE(p + 42), name = buf.toString("utf8", p + 46, p + 46 + nl);
-    const lnl = buf.readUInt16LE(off + 26), lel = buf.readUInt16LE(off + 28);
-    const start = off + 30 + lnl + lel;
-    files[name.split("/").pop()] = { method, data: buf.subarray(start, start + csize) };
-    p += 46 + nl + el + cl;
-  }
-  return files;
-}
-
-function splitCsv(l) {
-  if (l.indexOf('"') < 0) return l.split(",");
-  const out = []; let cur = "", q = false;
-  for (let i = 0; i < l.length; i++) {
-    const c = l[i];
-    if (q) { if (c === '"') { if (l[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += c; }
-    else if (c === '"') q = true; else if (c === ",") { out.push(cur); cur = ""; } else cur += c;
-  }
-  out.push(cur); return out;
-}
-
-function eachRow(f, cb) {
-  return new Promise((res, rej) => {
-    if (!f) return res();
-    const src = Readable.from([f.data]);
-    const s = f.method === 8 ? src.pipe(zlib.createInflateRaw()) : src;
-    const dec = new TextDecoder("utf-8"); let left = "", head = null;
-    const line = l => {
-      l = l.replace(/\r$/, ""); if (!l) return;
-      if (!head) { head = {}; splitCsv(l.replace(/^\uFEFF/, "")).forEach((h, i) => head[h.trim()] = i); return; }
-      cb(splitCsv(l), head);
-    };
-    s.on("data", c => { const a = (left + dec.decode(c, { stream: true })).split("\n"); left = a.pop(); for (const l of a) line(l); });
-    s.on("end", () => { if (left) line(left); res(); });
-    s.on("error", rej);
-  });
-}
-
-const tsec = s => { const a = s.split(":"); return a.length < 3 ? -1 : +a[0] * 3600 + +a[1] * 60 + +a[2]; };
-
-async function loadGtfs() {
-  if (loading) return; loading = true;
-  try {
-    console.log("GTFS: keliama…");
-    let buf;
-    const local = process.env.GTFS_FILE || path.join(__dirname, "gtfs.zip");
-    try {
-      if (process.env.GTFS_FILE) throw new Error("naudojamas vietinis failas");
-      const r = await fetch(GTFS, { signal: AbortSignal.timeout(90000) });
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      buf = Buffer.from(await r.arrayBuffer());
-      console.log("GTFS: parsisiųsta iš stops.lt");
-    } catch (e) {
-      if (!fs.existsSync(local)) throw e;
-      console.log("GTFS: naudojamas vietinis failas (" + e.message + ")");
-      buf = fs.readFileSync(local);
+function parseCsvLine(line) {
+  const out = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
     }
-    const z = readZip(buf), now = vilniusNow();
-    const routes = new Map(), rnames = [], rtype = [], rlong = [], rcol = [];
-    await eachRow(z["routes.txt"], (c, h) => { routes.set(c[h.route_id], rnames.length); rnames.push(c[h.route_short_name] || c[h.route_id]); rtype.push(+c[h.route_type] || 3); rlong.push(c[h.route_long_name] || ""); rcol.push(c[h.route_color] || ""); });
-    let agency = {};
-    await eachRow(z["agency.txt"], (c, h) => { agency = { name: c[h.agency_name], url: c[h.agency_url], phone: c[h.agency_phone] }; });
-    // aktyvios paslaugos šiandien ir rytoj
-    const cal = [], exc = new Map();
-    await eachRow(z["calendar.txt"], (c, h) => cal.push([c[h.service_id], ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"].map(d => c[h[d]] === "1"), +c[h.start_date], +c[h.end_date]]));
-    await eachRow(z["calendar_dates.txt"], (c, h) => { const k = c[h.service_id] + "|" + c[h.date]; exc.set(k, c[h.exception_type]); });
-    const active = (sid, date, wd) => {
-      const e = exc.get(sid + "|" + date); if (e === "2") return false; if (e === "1") return true;
-      return cal.some(r => r[0] === sid && r[1][wd] && date >= r[2] && date <= r[3]);
-    };
-    const validTo = cal.reduce((m, r) => Math.max(m, r[3]), 0);
-    const sids = new Set(cal.map(r => r[0])); for (const k of exc.keys()) sids.add(k.split("|")[0]);
-    const act = new Map(); for (const s of sids) act.set(s, [active(s, now.today, now.wd), active(s, now.tomorrow, now.wd2)]);
-    const heads = [], hidx = new Map(), trips = new Map(), shCount = new Map(), repOf = new Map();
-    await eachRow(z["trips.txt"], (c, h) => {
-      const ri = routes.get(c[h.route_id]) ?? 0;
-      const sh = h.shape_id !== undefined ? c[h.shape_id] : "", dir = h.direction_id !== undefined ? c[h.direction_id] : "0";
-      const hs = (h.trip_headsign !== undefined ? c[h.trip_headsign] : "") || "";
-      if (sh) { const k = ri + "|" + dir + "|" + sh; shCount.set(k, (shCount.get(k) || 0) + 1); if (!repOf.has(k)) repOf.set(k, [c[h.trip_id], hs]); }
-      const a = act.get(c[h.service_id]); if (!a || (!a[0] && !a[1])) return;
-      if (!hidx.has(hs)) { hidx.set(hs, heads.length); heads.push(hs); }
-      trips.set(c[h.trip_id], [ri, hidx.get(hs), a[0], a[1]]);
-    });
-    // kiekvienam maršrutui ir krypčiai: dažniausia trasa (shape) ir jos pavyzdinė kelionė
-    const best = new Map();
-    for (const [k, n] of shCount) { const [ri, dir] = k.split("|"); const bk = ri + "|" + dir; if (!best.has(bk) || best.get(bk)[0] < n) best.set(bk, [n, k]); }
-    const needShapes = new Set(), repTrips = new Map();
-    for (const [, [, k]] of best) { const [ri, dir, sh] = k.split("|"); needShapes.add(sh); const r = repOf.get(k); repTrips.set(r[0], { ri: +ri, dir, sh, h: r[1], st: [] }); }
-    const stops = [], ent = new Map();
-    await eachRow(z["stops.txt"], (c, h) => { stops.push([c[h.stop_id], c[h.stop_name], +(+c[h.stop_lat]).toFixed(6), +(+c[h.stop_lon]).toFixed(6)]); });
-    const shapePts = new Map();
-    await eachRow(z["shapes.txt"], (c, h) => {
-      const id = c[h.shape_id]; if (!needShapes.has(id)) return;
-      let a = shapePts.get(id); if (!a) shapePts.set(id, a = []);
-      a.push([+c[h.shape_pt_sequence], +(+c[h.shape_pt_lat]).toFixed(5), +(+c[h.shape_pt_lon]).toFixed(5)]);
-    });
-    await eachRow(z["stop_times.txt"], (c, h) => {
-      const rt = repTrips.get(c[h.trip_id]); if (rt) rt.st.push([+c[h.stop_sequence], c[h.stop_id]]);
-      const t = trips.get(c[h.trip_id]); if (!t) return;
-      let s = tsec(c[h.arrival_time] || ""); if (s < 0) s = tsec(c[h.departure_time] || ""); if (s < 0) return;
-      const sid = c[h.stop_id]; let a = ent.get(sid); if (!a) ent.set(sid, a = []);
-      if (t[2]) a.push(s, t[0], t[1]);
-      if (t[3] && s < 21600) a.push(s + 86400, t[0], t[1]);
-    });
-    for (const a of ent.values()) { // rūšiuoti pagal laiką
-      const rows = []; for (let i = 0; i < a.length; i += 3) rows.push([a[i], a[i + 1], a[i + 2]]);
-      rows.sort((x, y) => x[0] - y[0]); a.length = 0; for (const r of rows) a.push(r[0], r[1], r[2]);
-    }
-    const RT = new Map();
-    for (const rt of repTrips.values()) {
-      const pts = (shapePts.get(rt.sh) || []).sort((x, y) => x[0] - y[0]).map(x => [x[1], x[2]]);
-      const line = pts.filter((p, i) => !i || p[0] !== pts[i - 1][0] || p[1] !== pts[i - 1][1]);
-      const key = String(rnames[rt.ri]).toLowerCase();
-      if (!RT.has(key)) RT.set(key, { name: rnames[rt.ri], type: rtype[rt.ri], dirs: [] });
-      RT.get(key).dirs.push({ h: rt.h, line, stops: rt.st.sort((x, y) => x[0] - y[0]).map(x => x[1]) });
-    }
-    const seen = new Map();
-    rnames.forEach((n, i) => { const k = String(n).toLowerCase(); if (!seen.has(k)) seen.set(k, { n, l: rlong[i], t: rtype[i], c: rcol[i], h: [] }); });
-    for (const [k, r] of RT) { const o = seen.get(k); if (o) o.h = [...new Set(r.dirs.map(d => d.h).filter(Boolean))]; }
-    const info = { agency, validTo, date: now.today, stops: stops.length, routes: [...seen.values()], loaded: new Date().toISOString() };
-    DB = { date: now.today, stops, stopsJson: JSON.stringify(stops), infoJson: JSON.stringify(info), ent, rnames, rtype, heads, RT };
-    console.log("GTFS paruošta: stotelių", stops.length, ", maršrutų", rnames.length, ", trasų", RT.size);
-    loadErr = "";
-  } catch (e) { loadErr = String(e.message || e); console.log("GTFS klaida:", loadErr); }
-  loading = false;
-}
-
-const hhmm = s => { s %= 86400; return String(Math.floor(s / 3600)).padStart(2, "0") + ":" + String(Math.floor(s / 60) % 60).padStart(2, "0"); };
-
-function departures(id) {
-  const a = DB.ent.get(id) || [], now = vilniusNow().sec, out = [];
-  for (let i = 0; i < a.length && out.length < 20; i += 3) {
-    if (a[i] < now - 30) continue;
-    const o = { r: DB.rnames[a[i + 1]], ty: DB.rtype[a[i + 1]], h: DB.heads[a[i + 2]], t: hhmm(a[i]), m: Math.max(0, Math.round((a[i] - now) / 60)) };
-    if (!out.some(x => x.t === o.t && x.r === o.r && x.h === o.h)) out.push(o);
   }
+  out.push(cur);
   return out;
 }
 
-// ---------- serveris ----------
-const send = (res, code, type, body) => { res.writeHead(code, { "Content-Type": type + "; charset=utf-8", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" }); res.end(body); };
+function readGtfsCsv(filePath, onRow) {
+  if (!fs.existsSync(filePath)) return;
+  const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+  const lines = raw.split(/\r?\n/).filter(Boolean);
+  if (lines.length < 2) return;
+  const headers = parseCsvLine(lines[0]).map((h) => h.trim());
+  for (let i = 1; i < lines.length; i++) {
+    const cols = parseCsvLine(lines[i]);
+    const row = {};
+    for (let j = 0; j < headers.length; j++) row[headers[j]] = (cols[j] || "").trim();
+    onRow(row);
+  }
+}
+
+async function downloadFirstAvailableGtfs() {
+  fs.mkdirSync(WORK_DIR, { recursive: true });
+  for (const url of GTFS_SOURCES) {
+    try {
+      const res = await fetch(url, {
+        headers: { "User-Agent": "VilniusEnthusiastTracker/2.0" },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 1000) continue;
+      fs.writeFileSync(ZIP_PATH, buf);
+      return url;
+    } catch (_) {
+      // bandom kitą šaltinį
+    }
+  }
+  if (fs.existsSync(ZIP_PATH)) return "cached-local-zip";
+  throw new Error("Nepavyko atsisiųsti nei vieno GTFS archyvo.");
+}
+
+async function initGtfs() {
+  try {
+    const src = await downloadFirstAvailableGtfs();
+    fs.rmSync(EXTRACT_DIR, { recursive: true, force: true });
+    fs.mkdirSync(EXTRACT_DIR, { recursive: true });
+    const zip = new AdmZip(ZIP_PATH);
+    zip.extractAllTo(EXTRACT_DIR, true);
+
+    gtfs.stops.clear();
+    gtfs.routes.clear();
+    gtfs.trips.clear();
+    gtfs.stopTimesByStop.clear();
+    gtfs.stopTimesByTrip.clear();
+    gtfs.shapes.clear();
+    gtfs.calendar.clear();
+    gtfs.calendarDates.clear();
+
+    readGtfsCsv(path.join(EXTRACT_DIR, "stops.txt"), (r) => {
+      const lat = Number(r.stop_lat), lon = Number(r.stop_lon);
+      if (!r.stop_id || Number.isNaN(lat) || Number.isNaN(lon)) return;
+      gtfs.stops.set(r.stop_id, {
+        id: r.stop_id,
+        code: r.stop_code || "",
+        name: r.stop_name || r.stop_id,
+        lat,
+        lon,
+      });
+    });
+
+    readGtfsCsv(path.join(EXTRACT_DIR, "routes.txt"), (r) => {
+      gtfs.routes.set(r.route_id, {
+        id: r.route_id,
+        shortName: r.route_short_name || r.route_id,
+        longName: r.route_long_name || "",
+        type: Number(r.route_type ?? 3),
+      });
+    });
+
+    readGtfsCsv(path.join(EXTRACT_DIR, "trips.txt"), (r) => {
+      gtfs.trips.set(r.trip_id, {
+        id: r.trip_id,
+        routeId: r.route_id,
+        serviceId: r.service_id,
+        headsign: r.trip_headsign || "",
+        directionId: r.direction_id || "0",
+        shapeId: r.shape_id || "",
+      });
+    });
+
+    readGtfsCsv(path.join(EXTRACT_DIR, "calendar.txt"), (r) => {
+      gtfs.calendar.set(r.service_id, {
+        days: [
+          Number(r.monday || 0),
+          Number(r.tuesday || 0),
+          Number(r.wednesday || 0),
+          Number(r.thursday || 0),
+          Number(r.friday || 0),
+          Number(r.saturday || 0),
+          Number(r.sunday || 0),
+        ],
+        start: r.start_date || "00000000",
+        end: r.end_date || "99999999",
+      });
+    });
+
+    readGtfsCsv(path.join(EXTRACT_DIR, "calendar_dates.txt"), (r) => {
+      if (!gtfs.calendarDates.has(r.service_id)) {
+        gtfs.calendarDates.set(r.service_id, new Map());
+      }
+      gtfs.calendarDates.get(r.service_id).set(r.date, Number(r.exception_type));
+    });
+
+    readGtfsCsv(path.join(EXTRACT_DIR, "stop_times.txt"), (r) => {
+      const item = {
+        stopId: r.stop_id,
+        arrival: r.arrival_time || r.departure_time,
+        departure: r.departure_time || r.arrival_time,
+        seq: Number(r.stop_sequence || 0),
+      };
+      if (!gtfs.stopTimesByStop.has(r.stop_id)) gtfs.stopTimesByStop.set(r.stop_id, []);
+      gtfs.stopTimesByStop.get(r.stop_id).push({ ...item, tripId: r.trip_id });
+
+      if (!gtfs.stopTimesByTrip.has(r.trip_id)) gtfs.stopTimesByTrip.set(r.trip_id, []);
+      gtfs.stopTimesByTrip.get(r.trip_id).push(item);
+    });
+
+    for (const arr of gtfs.stopTimesByTrip.values()) {
+      arr.sort((a, b) => a.seq - b.seq);
+    }
+
+    readGtfsCsv(path.join(EXTRACT_DIR, "shapes.txt"), (r) => {
+      if (!gtfs.shapes.has(r.shape_id)) gtfs.shapes.set(r.shape_id, []);
+      gtfs.shapes.get(r.shape_id).push({
+        lat: Number(r.shape_pt_lat),
+        lon: Number(r.shape_pt_lon),
+        seq: Number(r.shape_pt_sequence || 0),
+      });
+    });
+    for (const pts of gtfs.shapes.values()) pts.sort((a, b) => a.seq - b.seq);
+
+    gtfs.sourceUsed = src;
+    gtfs.loaded = true;
+    console.log(`GTFS įkeltas (${src}): ${gtfs.stops.size} stotelių, ${gtfs.routes.size} maršrutų, ${gtfs.trips.size} reisų.`);
+  } catch (err) {
+    console.error("GTFS klaida:", err.message);
+  }
+}
+
+function isServiceActiveOnDate(serviceId, yyyymmdd) {
+  const exc = gtfs.calendarDates.get(serviceId)?.get(yyyymmdd);
+  if (exc === 1) return true;
+  if (exc === 2) return false;
+  const cal = gtfs.calendar.get(serviceId);
+  if (!cal) return gtfs.calendar.size === 0;
+  if (yyyymmdd < cal.start || yyyymmdd > cal.end) return false;
+  const y = Number(yyyymmdd.slice(0, 4));
+  const m = Number(yyyymmdd.slice(4, 6)) - 1;
+  const d = Number(yyyymmdd.slice(6, 8));
+  const dow = (new Date(Date.UTC(y, m, d)).getUTCDay() + 6) % 7; // 0 = Mon
+  return cal.days[dow] === 1;
+}
+
+function timeToSec(t) {
+  const [h, m, s] = String(t || "0:0:0").split(":").map(Number);
+  return (h || 0) * 3600 + (m || 0) * 60 + (s || 0);
+}
+
+function getVilniusNowParts() {
+  const now = new Date();
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Vilnius",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+  const yyyymmdd = `${parts.year}${parts.month}${parts.day}`;
+  const sec = Number(parts.hour) * 3600 + Number(parts.minute) * 60 + Number(parts.second);
+  return { yyyymmdd, sec };
+}
+
+async function getGpsData() {
+  if (Date.now() - gpsCache.t <= 5000 && gpsCache.body) {
+    return { body: gpsCache.body, stale: false };
+  }
+  if (!gpsInFlight) {
+    gpsInFlight = (async () => {
+      const r = await fetch(GPS_SRC, {
+        headers: { "User-Agent": "VilniusEnthusiastTracker/2.0" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const body = await r.text();
+      gpsCache = { t: Date.now(), body };
+      return body;
+    })().finally(() => { gpsInFlight = null; });
+  }
+  try {
+    return { body: await gpsInFlight, stale: false };
+  } catch (e) {
+    if (gpsCache.body) return { body: gpsCache.body, stale: true };
+    throw e;
+  }
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(payload));
+}
 
 http.createServer(async (req, res) => {
-  const u = new URL(req.url, "http://x");
-  if (u.pathname === "/gps") {
-    try {
-      if (Date.now() - gpsCache.t > 5000) {
-        const r = await fetch(GPS); if (!r.ok) throw new Error("HTTP " + r.status);
-        gpsCache = { t: Date.now(), body: await r.text() };
-      }
-      return send(res, 200, "text/plain", gpsCache.body);
-    } catch (e) { return send(res, 502, "text/plain", "Nepavyko gauti duomenu: " + e.message); }
-  }
-  if (u.pathname === "/stops" || u.pathname === "/stop" || u.pathname === "/route" || u.pathname === "/info") {
-    if (DB && DB.date !== vilniusNow().today && !loading) loadGtfs(); // nauja diena: perkrauti fone
-    if (!DB) { if (!loading && !loadErr) loadGtfs(); return send(res, 503, "application/json", JSON.stringify({ loading, error: loadErr })); }
-    if (u.pathname === "/info") return send(res, 200, "application/json", DB.infoJson);
-    if (u.pathname === "/route") return send(res, 200, "application/json", JSON.stringify(DB.RT.get((u.searchParams.get("name") || "").toLowerCase()) || null));
-    if (u.pathname === "/stops") return send(res, 200, "application/json", DB.stopsJson);
-    return send(res, 200, "application/json", JSON.stringify(departures(u.searchParams.get("id") || "")));
-  }
-  // Puslapis: ima bet kurį .html failą šiame aplanke (pirmenybė: index, Vilniuslivetest, vilnius-live)
-  let files = [];
-  try { files = fs.readdirSync(__dirname).filter(f => f.toLowerCase().endsWith(".html")); } catch (e) {}
-  const want = ["index.html", "vilniuslivetest.html", "vilnius-live.html"];
-  const pick = want.map(w => files.find(f => f.toLowerCase() === w)).find(Boolean) || files[0];
-  if (!pick) return send(res, 500, "text/plain", "Aplanke nera nei vieno .html failo");
-  fs.readFile(path.join(__dirname, pick), (err, data) => {
-    if (err) return send(res, 500, "text/plain", "Nepavyko nuskaityti " + pick);
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(data);
-  });
-}).listen(process.env.PORT || 3000, () => console.log("Veikia, prievadas " + (process.env.PORT || 3000)));
+  const parsed = new URL(req.url, `http://localhost:${PORT}`);
+  const p = parsed.pathname;
 
-loadGtfs();
-setInterval(() => { if (DB && DB.date !== vilniusNow().today) loadGtfs(); }, 600000);
+  if (p === "/gps") {
+    try {
+      const { body, stale } = await getGpsData();
+      res.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Access-Control-Allow-Origin": "*",
+        "X-Cache": stale ? "stale" : "fresh",
+      });
+      res.end(body);
+    } catch (e) {
+      res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("GPS klaida: " + e.message);
+    }
+    return;
+  }
+
+  if (p === "/api/meta") {
+    return sendJson(res, 200, {
+      loaded: gtfs.loaded,
+      sourceUsed: gtfs.sourceUsed,
+      stops: gtfs.stops.size,
+      routes: gtfs.routes.size,
+      trips: gtfs.trips.size,
+    });
+  }
+
+  if (p === "/api/stops") {
+    return sendJson(res, 200, Array.from(gtfs.stops.values()));
+  }
+
+  if (p === "/api/routes") {
+    const list = Array.from(gtfs.routes.values()).sort((a, b) =>
+      a.shortName.localeCompare(b.shortName, "lt", { numeric: true })
+    );
+    return sendJson(res, 200, list);
+  }
+
+  if (p === "/api/arrivals") {
+    const stopId = parsed.searchParams.get("stop_id") || "";
+    const { yyyymmdd, sec } = getVilniusNowParts();
+    const raw = gtfs.stopTimesByStop.get(stopId) || [];
+    const items = [];
+    for (const st of raw) {
+      const trip = gtfs.trips.get(st.tripId);
+      if (!trip || !isServiceActiveOnDate(trip.serviceId, yyyymmdd)) continue;
+      const depSec = timeToSec(st.departure || st.arrival);
+      if (depSec < sec - 60 || depSec > sec + 3 * 3600) continue;
+      const route = gtfs.routes.get(trip.routeId);
+      items.push({
+        tripId: trip.id,
+        routeId: trip.routeId,
+        routeShortName: route?.shortName || trip.routeId,
+        routeType: route?.type ?? 3,
+        headsign: trip.headsign,
+        directionId: trip.directionId,
+        shapeId: trip.shapeId,
+        seq: st.seq,
+        arrival: st.arrival,
+        departure: st.departure,
+        inMin: Math.max(0, Math.round((depSec - sec) / 60)),
+        depSec,
+      });
+    }
+    items.sort((a, b) => a.depSec - b.depSec);
+    return sendJson(res, 200, { stop: gtfs.stops.get(stopId) || null, arrivals: items.slice(0, 40) });
+  }
+
+  if (p === "/api/trip") {
+    const tripId = parsed.searchParams.get("trip_id") || "";
+    const trip = gtfs.trips.get(tripId);
+    if (!trip) return sendJson(res, 404, { error: "Reisas nerastas" });
+    const route = gtfs.routes.get(trip.routeId);
+    const sts = (gtfs.stopTimesByTrip.get(tripId) || []).map((st) => {
+      const stop = gtfs.stops.get(st.stopId);
+      return {
+        seq: st.seq,
+        stopId: st.stopId,
+        stopName: stop?.name || st.stopId,
+        stopCode: stop?.code || "",
+        lat: stop?.lat,
+        lon: stop?.lon,
+        arrival: st.arrival,
+        departure: st.departure,
+      };
+    });
+    return sendJson(res, 200, {
+      trip,
+      route,
+      shape: gtfs.shapes.get(trip.shapeId) || [],
+      stops: sts,
+    });
+  }
+
+  if (p === "/api/schedule") {
+    const routeId = parsed.searchParams.get("route_id") || "";
+    const dir = parsed.searchParams.get("direction_id") ?? "all";
+    const date = (parsed.searchParams.get("date") || getVilniusNowParts().yyyymmdd).replace(/-/g, "");
+    const trips = Array.from(gtfs.trips.values()).filter(
+      (t) =>
+        t.routeId === routeId &&
+        (dir === "all" || t.directionId === dir) &&
+        isServiceActiveOnDate(t.serviceId, date)
+    );
+    const rows = trips
+      .map((t) => {
+        const sts = gtfs.stopTimesByTrip.get(t.id) || [];
+        const first = sts[0];
+        const last = sts[sts.length - 1];
+        return {
+          tripId: t.id,
+          directionId: t.directionId,
+          headsign: t.headsign,
+          startTime: first?.departure || "",
+          endTime: last?.arrival || "",
+          firstStop: gtfs.stops.get(first?.stopId)?.name || "",
+          lastStop: gtfs.stops.get(last?.stopId)?.name || "",
+          stopCount: sts.length,
+        };
+      })
+      .sort((a, b) => timeToSec(a.startTime) - timeToSec(b.startTime));
+    return sendJson(res, 200, { route: gtfs.routes.get(routeId) || null, date, trips: rows });
+  }
+
+  if (p === "/" || p === "/index.html" || p === "/vilnius-live.html") {
+    fs.readFile(HTML_PATH, (err, data) => {
+      if (err) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        return res.end("Nerastas vilnius-live.html");
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(data);
+    });
+    return;
+  }
+
+  res.writeHead(404);
+  res.end("Not Found");
+}).listen(PORT, "0.0.0.0", async () => {
+  console.log(`Serveris veikia: http://localhost:${PORT}`);
+  await initGtfs();
+});
