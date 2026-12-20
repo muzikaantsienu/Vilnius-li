@@ -1,5 +1,5 @@
 // Paleidimas: node server.js   (Node 18+, jokių papildomų bibliotekų)
-// /          -> vilnius-live.html
+// /          -> bet kuris .html failas aplanke (Vilniuslivetest.html ir pan.)
 // /gps       -> stops.lt gyvi duomenys (perduodami)
 // /stops     -> visos stotelės (iš GTFS)
 // /stop?id=  -> artimiausi atvykimai į stotelę pagal tvarkaraštį (iš GTFS)
@@ -78,10 +78,24 @@ async function loadGtfs() {
   if (loading) return; loading = true;
   try {
     console.log("GTFS: keliama…");
-    const buf = process.env.GTFS_FILE ? fs.readFileSync(process.env.GTFS_FILE) : Buffer.from(await (await fetch(GTFS)).arrayBuffer());
+    let buf;
+    const local = process.env.GTFS_FILE || path.join(__dirname, "gtfs.zip");
+    try {
+      if (process.env.GTFS_FILE) throw new Error("naudojamas vietinis failas");
+      const r = await fetch(GTFS, { signal: AbortSignal.timeout(90000) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      buf = Buffer.from(await r.arrayBuffer());
+      console.log("GTFS: parsisiųsta iš stops.lt");
+    } catch (e) {
+      if (!fs.existsSync(local)) throw e;
+      console.log("GTFS: naudojamas vietinis failas (" + e.message + ")");
+      buf = fs.readFileSync(local);
+    }
     const z = readZip(buf), now = vilniusNow();
-    const routes = new Map(), rnames = [], rtype = [];
-    await eachRow(z["routes.txt"], (c, h) => { routes.set(c[h.route_id], rnames.length); rnames.push(c[h.route_short_name] || c[h.route_id]); rtype.push(+c[h.route_type] || 3); });
+    const routes = new Map(), rnames = [], rtype = [], rlong = [], rcol = [];
+    await eachRow(z["routes.txt"], (c, h) => { routes.set(c[h.route_id], rnames.length); rnames.push(c[h.route_short_name] || c[h.route_id]); rtype.push(+c[h.route_type] || 3); rlong.push(c[h.route_long_name] || ""); rcol.push(c[h.route_color] || ""); });
+    let agency = {};
+    await eachRow(z["agency.txt"], (c, h) => { agency = { name: c[h.agency_name], url: c[h.agency_url], phone: c[h.agency_phone] }; });
     // aktyvios paslaugos šiandien ir rytoj
     const cal = [], exc = new Map();
     await eachRow(z["calendar.txt"], (c, h) => cal.push([c[h.service_id], ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"].map(d => c[h[d]] === "1"), +c[h.start_date], +c[h.end_date]]));
@@ -90,18 +104,34 @@ async function loadGtfs() {
       const e = exc.get(sid + "|" + date); if (e === "2") return false; if (e === "1") return true;
       return cal.some(r => r[0] === sid && r[1][wd] && date >= r[2] && date <= r[3]);
     };
+    const validTo = cal.reduce((m, r) => Math.max(m, r[3]), 0);
     const sids = new Set(cal.map(r => r[0])); for (const k of exc.keys()) sids.add(k.split("|")[0]);
     const act = new Map(); for (const s of sids) act.set(s, [active(s, now.today, now.wd), active(s, now.tomorrow, now.wd2)]);
-    const heads = [], hidx = new Map(), trips = new Map();
+    const heads = [], hidx = new Map(), trips = new Map(), shCount = new Map(), repOf = new Map();
     await eachRow(z["trips.txt"], (c, h) => {
-      const a = act.get(c[h.service_id]); if (!a || (!a[0] && !a[1])) return;
+      const ri = routes.get(c[h.route_id]) ?? 0;
+      const sh = h.shape_id !== undefined ? c[h.shape_id] : "", dir = h.direction_id !== undefined ? c[h.direction_id] : "0";
       const hs = (h.trip_headsign !== undefined ? c[h.trip_headsign] : "") || "";
+      if (sh) { const k = ri + "|" + dir + "|" + sh; shCount.set(k, (shCount.get(k) || 0) + 1); if (!repOf.has(k)) repOf.set(k, [c[h.trip_id], hs]); }
+      const a = act.get(c[h.service_id]); if (!a || (!a[0] && !a[1])) return;
       if (!hidx.has(hs)) { hidx.set(hs, heads.length); heads.push(hs); }
-      trips.set(c[h.trip_id], [routes.get(c[h.route_id]) ?? 0, hidx.get(hs), a[0], a[1]]);
+      trips.set(c[h.trip_id], [ri, hidx.get(hs), a[0], a[1]]);
     });
+    // kiekvienam maršrutui ir krypčiai: dažniausia trasa (shape) ir jos pavyzdinė kelionė
+    const best = new Map();
+    for (const [k, n] of shCount) { const [ri, dir] = k.split("|"); const bk = ri + "|" + dir; if (!best.has(bk) || best.get(bk)[0] < n) best.set(bk, [n, k]); }
+    const needShapes = new Set(), repTrips = new Map();
+    for (const [, [, k]] of best) { const [ri, dir, sh] = k.split("|"); needShapes.add(sh); const r = repOf.get(k); repTrips.set(r[0], { ri: +ri, dir, sh, h: r[1], st: [] }); }
     const stops = [], ent = new Map();
     await eachRow(z["stops.txt"], (c, h) => { stops.push([c[h.stop_id], c[h.stop_name], +(+c[h.stop_lat]).toFixed(6), +(+c[h.stop_lon]).toFixed(6)]); });
+    const shapePts = new Map();
+    await eachRow(z["shapes.txt"], (c, h) => {
+      const id = c[h.shape_id]; if (!needShapes.has(id)) return;
+      let a = shapePts.get(id); if (!a) shapePts.set(id, a = []);
+      a.push([+c[h.shape_pt_sequence], +(+c[h.shape_pt_lat]).toFixed(5), +(+c[h.shape_pt_lon]).toFixed(5)]);
+    });
     await eachRow(z["stop_times.txt"], (c, h) => {
+      const rt = repTrips.get(c[h.trip_id]); if (rt) rt.st.push([+c[h.stop_sequence], c[h.stop_id]]);
       const t = trips.get(c[h.trip_id]); if (!t) return;
       let s = tsec(c[h.arrival_time] || ""); if (s < 0) s = tsec(c[h.departure_time] || ""); if (s < 0) return;
       const sid = c[h.stop_id]; let a = ent.get(sid); if (!a) ent.set(sid, a = []);
@@ -112,8 +142,20 @@ async function loadGtfs() {
       const rows = []; for (let i = 0; i < a.length; i += 3) rows.push([a[i], a[i + 1], a[i + 2]]);
       rows.sort((x, y) => x[0] - y[0]); a.length = 0; for (const r of rows) a.push(r[0], r[1], r[2]);
     }
-    DB = { date: now.today, stops, stopsJson: JSON.stringify(stops), ent, rnames, rtype, heads };
-    console.log("GTFS paruošta: stotelių", stops.length, ", maršrutų", rnames.length);
+    const RT = new Map();
+    for (const rt of repTrips.values()) {
+      const pts = (shapePts.get(rt.sh) || []).sort((x, y) => x[0] - y[0]).map(x => [x[1], x[2]]);
+      const line = pts.filter((p, i) => !i || p[0] !== pts[i - 1][0] || p[1] !== pts[i - 1][1]);
+      const key = String(rnames[rt.ri]).toLowerCase();
+      if (!RT.has(key)) RT.set(key, { name: rnames[rt.ri], type: rtype[rt.ri], dirs: [] });
+      RT.get(key).dirs.push({ h: rt.h, line, stops: rt.st.sort((x, y) => x[0] - y[0]).map(x => x[1]) });
+    }
+    const seen = new Map();
+    rnames.forEach((n, i) => { const k = String(n).toLowerCase(); if (!seen.has(k)) seen.set(k, { n, l: rlong[i], t: rtype[i], c: rcol[i], h: [] }); });
+    for (const [k, r] of RT) { const o = seen.get(k); if (o) o.h = [...new Set(r.dirs.map(d => d.h).filter(Boolean))]; }
+    const info = { agency, validTo, date: now.today, stops: stops.length, routes: [...seen.values()], loaded: new Date().toISOString() };
+    DB = { date: now.today, stops, stopsJson: JSON.stringify(stops), infoJson: JSON.stringify(info), ent, rnames, rtype, heads, RT };
+    console.log("GTFS paruošta: stotelių", stops.length, ", maršrutų", rnames.length, ", trasų", RT.size);
     loadErr = "";
   } catch (e) { loadErr = String(e.message || e); console.log("GTFS klaida:", loadErr); }
   loading = false;
@@ -145,14 +187,22 @@ http.createServer(async (req, res) => {
       return send(res, 200, "text/plain", gpsCache.body);
     } catch (e) { return send(res, 502, "text/plain", "Nepavyko gauti duomenu: " + e.message); }
   }
-  if (u.pathname === "/stops" || u.pathname === "/stop") {
+  if (u.pathname === "/stops" || u.pathname === "/stop" || u.pathname === "/route" || u.pathname === "/info") {
     if (DB && DB.date !== vilniusNow().today && !loading) loadGtfs(); // nauja diena: perkrauti fone
     if (!DB) { if (!loading && !loadErr) loadGtfs(); return send(res, 503, "application/json", JSON.stringify({ loading, error: loadErr })); }
+    if (u.pathname === "/info") return send(res, 200, "application/json", DB.infoJson);
+    if (u.pathname === "/route") return send(res, 200, "application/json", JSON.stringify(DB.RT.get((u.searchParams.get("name") || "").toLowerCase()) || null));
     if (u.pathname === "/stops") return send(res, 200, "application/json", DB.stopsJson);
     return send(res, 200, "application/json", JSON.stringify(departures(u.searchParams.get("id") || "")));
   }
-  fs.readFile(path.join(__dirname, "vilnius-live.html"), (err, data) => {
-    if (err) return send(res, 500, "text/plain", "Nerastas vilnius-live.html");
+  // Puslapis: ima bet kurį .html failą šiame aplanke (pirmenybė: index, Vilniuslivetest, vilnius-live)
+  let files = [];
+  try { files = fs.readdirSync(__dirname).filter(f => f.toLowerCase().endsWith(".html")); } catch (e) {}
+  const want = ["index.html", "vilniuslivetest.html", "vilnius-live.html"];
+  const pick = want.map(w => files.find(f => f.toLowerCase() === w)).find(Boolean) || files[0];
+  if (!pick) return send(res, 500, "text/plain", "Aplanke nera nei vieno .html failo");
+  fs.readFile(path.join(__dirname, pick), (err, data) => {
+    if (err) return send(res, 500, "text/plain", "Nepavyko nuskaityti " + pick);
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(data);
   });
 }).listen(process.env.PORT || 3000, () => console.log("Veikia, prievadas " + (process.env.PORT || 3000)));
